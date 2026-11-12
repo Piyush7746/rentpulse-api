@@ -1,0 +1,38 @@
+config:
+  target: "http://localhost:3001"
+  phases:
+    - duration: 60
+      arrivalRate: 5
+      rampTo: 20
+      name: Ramp up load
+    - duration: 120
+      arrivalRate: 20
+      name: Sustained load (Simulating ~2400 logins/hr)
+  payload:
+    # We can use a CSV file for multiple accounts, but for now we'll use a single mock account
+    # as the backend has authentication bypassed for testing environments.
+    path: "users.csv"
+    fields:
+      - "email"
+      - "password"
+scenarios:
+  - name: "Landlord Login and Fetch Properties"
+    flow:
+      - post:
+          url: "/api/auth/login"
+          json:
+            email: "{{ email }}"
+            password: "{{ password }}"
+          capture:
+            - json: "$.session.access_token"
+              as: "token"
+            - json: "$.user.id"
+              as: "userId"
+      - get:
+          url: "/api/properties?userId={{ userId }}"
+          headers:
+            Authorization: "Bearer {{ token }}"
+      - get:
+          url: "/api/leases?userId={{ userId }}"
+          headers:
+            Authorization: "Bearer {{ token }}"
