@@ -1,4 +1,6 @@
 const { createAdminClient } = require('../lib/supabase');
+const { getPeriodEnd, getPlanId } = require('../lib/stripe-helpers');
+const { getCustomerIdField, getSubscriptionIdField } = require('../lib/stripe-mode');
 const { stripe } = require('../lib/stripe');
 require('dotenv').config();
 
@@ -39,8 +41,8 @@ async function syncAllUsers() {
                         user_id: user.id,
                         plan_id: 'free',
                         status: 'cancelled',
-                        stripe_customer_id: null,
-                        stripe_subscription_id: null,
+                        [getCustomerIdField()]: null,
+                        [getSubscriptionIdField()]: null,
                         updated_at: new Date().toISOString()
                     }, { onConflict: 'user_id' });
                     console.log('DOWNGRADED (No Stripe Customer)');
@@ -61,23 +63,23 @@ async function syncAllUsers() {
                 const sub = activeSubs.data[0];
                 await supabase.from('subscriptions').upsert({
                     user_id: user.id,
-                    stripe_customer_id: customer.id,
-                    stripe_subscription_id: sub.id,
-                    plan_id: sub.plan.metadata?.planId || 'starter',
+                    [getCustomerIdField()]: customer.id,
+                    [getSubscriptionIdField()]: sub.id,
+                    plan_id: getPlanId(sub) || 'starter',
                     status: 'active',
                     cancel_at_period_end: sub.cancel_at_period_end,
-                    current_period_end: new Date(sub.current_period_end * 1000),
+                    current_period_end: getPeriodEnd(sub),
                     updated_at: new Date().toISOString()
                 }, { onConflict: 'user_id' });
-                console.log(`SYNCED (Active: ${sub.plan.metadata?.planId || 'starter'})`);
+                console.log(`SYNCED (Active: ${getPlanId(sub) || 'starter'})`);
             } else {
                 // Customer exists but no active sub -> Free
                 await supabase.from('subscriptions').upsert({
                     user_id: user.id,
-                    stripe_customer_id: customer.id,
+                    [getCustomerIdField()]: customer.id,
                     plan_id: 'free',
                     status: 'active',
-                    stripe_subscription_id: null,
+                    [getSubscriptionIdField()]: null,
                     updated_at: new Date().toISOString()
                 }, { onConflict: 'user_id' });
                 console.log('SYNCED (Free - Customer exists but no sub)');

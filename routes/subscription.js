@@ -3,6 +3,7 @@ const router = express.Router();
 const { supabase, createAdminClient } = require('../lib/supabase');
 const { stripe } = require('../lib/stripe');
 const { getCustomerIdField, getSubscriptionIdField } = require('../lib/stripe-mode');
+const { getPeriodEnd, getPeriodEndSeconds, getPlanId } = require('../lib/stripe-helpers');
 const bodyParser = require('body-parser');
 
 const { PLAN_LIMITS } = require('../lib/limits');
@@ -25,7 +26,7 @@ const getUserSubscriptionData = async (userId, email, sessionId = null) => {
                     plan_id: session.metadata.planId || 'free',
                     status: 'active',
                     cancel_at_period_end: false,
-                    current_period_end: session.subscription ? new Date((await stripe.subscriptions.retrieve(session.subscription)).current_period_end * 1000) : null,
+                    current_period_end: session.subscription ? getPeriodEnd(await stripe.subscriptions.retrieve(session.subscription)) : null,
                     last_synced_at: new Date().toISOString()
                 };
                 await admin.from('subscriptions').upsert(updateData, { onConflict: 'user_id' });
@@ -48,7 +49,8 @@ const getUserSubscriptionData = async (userId, email, sessionId = null) => {
     }
 
     // 3. Fallback: Search Stripe by Email if DB says free
-    if (subscription.plan_id === 'free') {
+    // Only with a real email: an empty email would list every customer in the account.
+    if (subscription.plan_id === 'free' && email) {
         try {
             const customers = await stripe.customers.list({ email, limit: 1 });
             if (customers.data.length > 0) {
@@ -65,10 +67,10 @@ const getUserSubscriptionData = async (userId, email, sessionId = null) => {
                         user_id: userId,
                         [getCustomerIdField()]: customer.id,
                         [getSubscriptionIdField()]: sub.id,
-                        plan_id: sub.plan.metadata?.planId || 'starter',
+                        plan_id: getPlanId(sub) || 'starter',
                         status: 'active',
                         cancel_at_period_end: sub.cancel_at_period_end,
-                        current_period_end: new Date(sub.current_period_end * 1000),
+                        current_period_end: getPeriodEnd(sub),
                         last_synced_at: new Date().toISOString()
                     };
                     await admin.from('subscriptions').upsert(updatedData, { onConflict: 'user_id' });
@@ -92,7 +94,7 @@ const getUserSubscriptionData = async (userId, email, sessionId = null) => {
             const stripeSub = await stripe.subscriptions.retrieve(subscription[subIdField]);
 
             const inactiveStatuses = ['incomplete_expired', 'past_due', 'unpaid', 'canceled'];
-            const isGraceful = stripeSub.status === 'canceled' && stripeSub.current_period_end > (Date.now() / 1000);
+            const isGraceful = stripeSub.status === 'canceled' && (getPeriodEndSeconds(stripeSub) || 0) > (Date.now() / 1000);
 
             if (inactiveStatuses.includes(stripeSub.status) && !isGraceful) {
                 const admin = createAdminClient();
@@ -102,7 +104,7 @@ const getUserSubscriptionData = async (userId, email, sessionId = null) => {
                     status: stripeSub.status === 'canceled' ? 'cancelled' : 'inactive',
                     [subIdField]: null,
                     [getCustomerIdField()]: null,
-                    current_period_end: new Date(stripeSub.current_period_end * 1000),
+                    current_period_end: getPeriodEnd(stripeSub),
                     cancel_at_period_end: stripeSub.cancel_at_period_end,
                     last_synced_at: new Date().toISOString()
                 };
@@ -111,7 +113,7 @@ const getUserSubscriptionData = async (userId, email, sessionId = null) => {
             } else {
                 const admin = createAdminClient();
                 const freshData = {
-                    current_period_end: new Date(stripeSub.current_period_end * 1000),
+                    current_period_end: getPeriodEnd(stripeSub),
                     cancel_at_period_end: stripeSub.cancel_at_period_end,
                     last_synced_at: new Date().toISOString()
                 };
@@ -125,8 +127,8 @@ const getUserSubscriptionData = async (userId, email, sessionId = null) => {
                     user_id: userId,
                     plan_id: 'free',
                     status: 'cancelled',
-                    stripe_subscription_id: null,
-                    stripe_customer_id: null,
+                    [getSubscriptionIdField()]: null,
+                    [getCustomerIdField()]: null,
                     last_synced_at: new Date().toISOString()
                 };
                 await admin.from('subscriptions').upsert(downgradedData, { onConflict: 'user_id' });
@@ -163,9 +165,10 @@ router.get('/', async (req, res) => {
         // Fetch stripe_price_id and interval for UI display
         let stripe_price_id = null;
         let stripe_interval = null;
-        if (subscription.stripe_subscription_id) {
+        const stripeSubscriptionId = subscription[getSubscriptionIdField()];
+        if (stripeSubscriptionId) {
             try {
-                const stripeSub = await stripe.subscriptions.retrieve(subscription.stripe_subscription_id);
+                const stripeSub = await stripe.subscriptions.retrieve(stripeSubscriptionId);
                 if (stripeSub.items?.data?.[0]?.price?.id) {
                     stripe_price_id = stripeSub.items.data[0].price.id;
                     stripe_interval = stripeSub.items.data[0].price.recurring?.interval;
@@ -188,14 +191,29 @@ router.get('/', async (req, res) => {
 
 // POST /create-checkout-session
 router.post('/create-checkout-session', async (req, res) => {
-    const { priceId, planId } = req.body; // planId: 'starter', 'growth', 'pro'
+    const { priceId } = req.body;
     const userId = req.user.id;
     const userEmail = req.user.email;
 
     try {
+        // The plan comes from the price's own metadata, never from the client.
+        if (!priceId || typeof priceId !== 'string') {
+            return res.status(400).json({ error: 'priceId is required' });
+        }
+        let price;
+        try {
+            price = await stripe.prices.retrieve(priceId);
+        } catch (e) {
+            return res.status(400).json({ error: 'Unknown price' });
+        }
+        const planId = price.metadata?.planId;
+        if (!price.active || !price.recurring || !PLAN_LIMITS[planId] || planId === 'free') {
+            return res.status(400).json({ error: 'This price is not a RentPulse subscription plan' });
+        }
+
         // Get or create customer
         // Ideally we store stripe_customer_id in subscriptions table.
-        let subscription = await getUserSubscriptionData(userId);
+        let subscription = await getUserSubscriptionData(userId, userEmail);
         let customerId = subscription[getCustomerIdField()];
 
         if (!customerId) {
@@ -228,6 +246,10 @@ router.post('/create-checkout-session', async (req, res) => {
                 userId: userId,
                 planId: planId
             },
+            // Copied onto the subscription so later webhook events know the plan and user.
+            subscription_data: {
+                metadata: { userId: userId, planId: planId }
+            },
             success_url: `${process.env.FRONTEND_URL || 'http://localhost:5173'}/dashboard?session_id={CHECKOUT_SESSION_ID}`,
             cancel_url: `${process.env.FRONTEND_URL || 'http://localhost:5173'}/dashboard`,
         });
@@ -244,11 +266,11 @@ router.post('/cancel', async (req, res) => {
     try {
         const userId = req.user.id;
         const userEmail = req.user.email;
-        let subscription = await getUserSubscriptionData(userId);
+        let subscription = await getUserSubscriptionData(userId, userEmail);
 
-        console.log(`Cancellation request for user ${userId} (${userEmail}). Current plan: ${subscription.plan_id}, Stripe Sub ID: ${subscription.stripe_subscription_id}`);
+        console.log(`Cancellation request for user ${userId} (${userEmail}). Current plan: ${subscription.plan_id}, Stripe Sub ID: ${subscription[getSubscriptionIdField()]}`);
 
-        let stripeSubscriptionId = subscription.stripe_subscription_id;
+        let stripeSubscriptionId = subscription[getSubscriptionIdField()];
 
         // If ID is missing, search Stripe by email to find "ghost" subscriptions
         if (!stripeSubscriptionId) {
@@ -304,9 +326,9 @@ router.post('/cancel', async (req, res) => {
         const admin = createAdminClient();
         const updatedData = {
             user_id: userId,
-            stripe_subscription_id: stripeSubscriptionId,
+            [getSubscriptionIdField()]: stripeSubscriptionId,
             cancel_at_period_end: true,
-            current_period_end: new Date(stripeSub.current_period_end * 1000),
+            current_period_end: getPeriodEnd(stripeSub),
             status: 'active', // Stays active until period end
             updated_at: new Date().toISOString(),
             plan_id: subscription.plan_id === 'free' ? 'starter' : subscription.plan_id // Restore plan ID if it was 'free' in DB

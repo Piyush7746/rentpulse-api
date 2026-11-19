@@ -3,11 +3,17 @@ const router = express.Router();
 const { createAdminClient } = require('../lib/supabase');
 const { stripe } = require('../lib/stripe');
 const { cacheService } = require('../lib/cache');
+const { getCustomerIdField, getSubscriptionIdField } = require('../lib/stripe-mode');
+const { getPeriodEnd, getPlanId, getInvoiceSubscriptionId } = require('../lib/stripe-helpers');
 
 // This route must be used with express.raw() in the main index.js
 router.post('/', express.raw({ type: 'application/json' }), async (req, res) => {
     const sig = req.headers['stripe-signature'];
     const endpointSecret = process.env.STRIPE_WEBHOOK_SECRET;
+    if (!endpointSecret) {
+        console.error('Webhook Error: STRIPE_WEBHOOK_SECRET is not set');
+        return res.status(500).send('Webhook not configured');
+    }
 
     let event;
 
@@ -19,7 +25,11 @@ router.post('/', express.raw({ type: 'application/json' }), async (req, res) => 
     }
 
     const admin = createAdminClient();
+    // Test-mode and live-mode Stripe IDs are stored in separate columns.
+    const customerIdField = getCustomerIdField();
+    const subscriptionIdField = getSubscriptionIdField();
 
+    try {
     // Handle the event
     switch (event.type) {
         case 'checkout.session.completed': {
@@ -46,7 +56,8 @@ router.post('/', express.raw({ type: 'application/json' }), async (req, res) => 
                     .single();
 
                 if (updateError) {
-                    console.error(`Failed to update payment ${paymentId}:`, updateError);
+                    // Throwing returns a 500 so Stripe retries the event.
+                    throw new Error(`Failed to update payment ${paymentId}: ${updateError.message}`);
                 } else {
                     console.log(`✅ Payment ${paymentId} marked as paid via Stripe`);
 
@@ -57,6 +68,10 @@ router.post('/', express.raw({ type: 'application/json' }), async (req, res) => 
             }
 
             // Otherwise, handle subscription checkout
+            if (session.mode !== 'subscription' || !session.metadata?.userId) {
+                console.log(`Ignoring checkout session ${session.id} (not a RentPulse subscription)`);
+                break;
+            }
             const userId = session.metadata.userId;
             const checkoutPlanId = session.metadata.planId;
             const subscriptionId = session.subscription;
@@ -64,14 +79,15 @@ router.post('/', express.raw({ type: 'application/json' }), async (req, res) => 
 
             // 1. Check for existing subscription to prevent duplicates
             const { data: existingSub } = await admin.from('subscriptions')
-                .select('stripe_subscription_id')
+                .select(subscriptionIdField)
                 .eq('user_id', userId)
-                .single();
+                .maybeSingle();
 
-            if (existingSub && existingSub.stripe_subscription_id && existingSub.stripe_subscription_id !== subscriptionId) {
+            const oldSubscriptionId = existingSub?.[subscriptionIdField];
+            if (oldSubscriptionId && oldSubscriptionId !== subscriptionId) {
                 try {
-                    console.log(`Cancelling old subscription ${existingSub.stripe_subscription_id} for user ${userId}`);
-                    await stripe.subscriptions.cancel(existingSub.stripe_subscription_id);
+                    console.log(`Cancelling old subscription ${oldSubscriptionId} for user ${userId}`);
+                    await stripe.subscriptions.cancel(oldSubscriptionId);
                 } catch (cancelError) {
                     console.error(`Failed to cancel old sub: ${cancelError.message}`);
                     // Continue anyway to avoid blocking the new subscription
@@ -79,15 +95,25 @@ router.post('/', express.raw({ type: 'application/json' }), async (req, res) => 
             }
 
             // 2. Update user subscription
-            await admin.from('subscriptions').upsert({
+            let currentPeriodEnd = null;
+            try {
+                currentPeriodEnd = getPeriodEnd(await stripe.subscriptions.retrieve(subscriptionId));
+            } catch (e) {
+                console.error(`Could not read period end for ${subscriptionId}: ${e.message}`);
+            }
+
+            const { error: upsertError } = await admin.from('subscriptions').upsert({
                 user_id: userId,
-                stripe_customer_id: customerId,
-                stripe_subscription_id: subscriptionId,
+                [customerIdField]: customerId,
+                [subscriptionIdField]: subscriptionId,
                 plan_id: checkoutPlanId,
                 status: 'active',
+                cancel_at_period_end: false,
+                current_period_end: currentPeriodEnd,
                 updated_at: new Date().toISOString(),
                 last_synced_at: new Date().toISOString()
             }, { onConflict: 'user_id' });
+            if (upsertError) throw new Error(`Failed to save subscription for ${userId}: ${upsertError.message}`);
 
             console.log(`User ${userId} subscribed to ${checkoutPlanId}`);
             break;
@@ -97,19 +123,25 @@ router.post('/', express.raw({ type: 'application/json' }), async (req, res) => 
         case 'customer.subscription.deleted': {
             const sub = event.data.object;
             const status = sub.status;
-            const currentPeriodEnd = new Date(sub.current_period_end * 1000);
+            const currentPeriodEnd = getPeriodEnd(sub);
             const cancelAtPeriodEnd = sub.cancel_at_period_end;
 
             // Map Stripe plan ID if possible
-            let updatedPlanId = sub.metadata?.planId || sub.plan?.metadata?.planId;
+            let updatedPlanId = getPlanId(sub);
 
             console.log(`Webhook: Subscription ${sub.id} ${event.type}. Status: ${status}`);
 
             // Find user by customer id
             const { data: userSub } = await admin.from('subscriptions')
-                .select('user_id, plan_id')
-                .eq('stripe_customer_id', sub.customer)
-                .single();
+                .select(`user_id, plan_id, ${subscriptionIdField}`)
+                .eq(customerIdField, sub.customer)
+                .maybeSingle();
+
+            // Ignore events for a subscription the user has already replaced
+            if (userSub && userSub[subscriptionIdField] && userSub[subscriptionIdField] !== sub.id) {
+                console.log(`Ignoring ${event.type} for replaced subscription ${sub.id}`);
+                break;
+            }
 
             if (userSub) {
                 const updateData = {
@@ -119,12 +151,12 @@ router.post('/', express.raw({ type: 'application/json' }), async (req, res) => 
                     last_synced_at: new Date().toISOString()
                 };
 
-                // If Stripe explicitly has planId in metadata, use it
-                if (updatedPlanId) {
-                    updateData.plan_id = updatedPlanId;
-                } else if (status === 'canceled' || status === 'unpaid') {
+                if (status === 'canceled' || status === 'unpaid' || event.type === 'customer.subscription.deleted') {
                     // Downgrade to free if deleted or unpaid
                     updateData.plan_id = 'free';
+                } else if (updatedPlanId) {
+                    // Plan from Stripe metadata (e.g. after a plan change)
+                    updateData.plan_id = updatedPlanId;
                 }
 
                 await admin.from('subscriptions')
@@ -138,11 +170,12 @@ router.post('/', express.raw({ type: 'application/json' }), async (req, res) => 
 
         case 'invoice.payment_failed': {
             const invoice = event.data.object;
-            if (invoice.subscription) {
+            const invoiceSubscriptionId = getInvoiceSubscriptionId(invoice);
+            if (invoiceSubscriptionId) {
                 const { data: subToFail } = await admin.from('subscriptions')
                     .select('user_id')
-                    .eq('stripe_subscription_id', invoice.subscription)
-                    .single();
+                    .eq(subscriptionIdField, invoiceSubscriptionId)
+                    .maybeSingle();
 
                 if (subToFail) {
                     await admin.from('subscriptions').update({
@@ -157,6 +190,11 @@ router.post('/', express.raw({ type: 'application/json' }), async (req, res) => 
 
         default:
             console.log(`Unhandled event type ${event.type}`);
+    }
+    } catch (handlerError) {
+        // A 500 makes Stripe retry the event later.
+        console.error(`Webhook handler error for ${event.type}:`, handlerError.message);
+        return res.status(500).send('Webhook handler error');
     }
 
     res.send();

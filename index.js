@@ -70,6 +70,7 @@ const expensesRoutes = require('./routes/expenses');
 const contactRoutes = require('./routes/contact');
 const taxRoutes = require('./routes/tax');
 const { router: remindersRoutes, getTenantOnDuty } = require('./routes/reminders');
+const { supabase: adminSupabase } = require('./lib/supabase');
 const { sendSMS } = require('./lib/sms');
 
 // Public Routes
@@ -111,26 +112,37 @@ app.get('/health', (req, res) => {
     res.json({ status: 'ok' });
 });
 
-// Schedule Thursday 6:00 PM cron job for chore reminders
-cron.schedule('0 18 * * 4', async () => {
-    console.log('[Cron] Running weekly chore reminder job...');
-    try {
-        const tenant = await getTenantOnDuty();
-        if (tenant && tenant.phone) {
-            const message = `Hi ${tenant.name}, just a friendly reminder that it's your turn for house chores this week! Please clean the common area and remember tomorrow is garbage collection.`;
-            await sendSMS(tenant.phone, message);
-        } else {
-            console.log('[Cron] No active tenant found with a phone number.');
+// Weekly chore reminder SMS (Thursdays 6:00 PM). Opt-in: set CHORE_REMINDER_SMS_ENABLED=true.
+// Each landlord's tenant on duty (rotating weekly among that landlord's active tenants) gets one text.
+if (process.env.CHORE_REMINDER_SMS_ENABLED === 'true') {
+    cron.schedule('0 18 * * 4', async () => {
+        console.log('[Cron] Running weekly chore reminder job...');
+        try {
+            const { data: rows, error } = await adminSupabase
+                .from('tenants')
+                .select('owner_id')
+                .neq('status', 'past');
+            if (error) throw new Error(error.message);
+
+            const ownerIds = [...new Set((rows || []).map(r => r.owner_id).filter(Boolean))];
+            for (const ownerId of ownerIds) {
+                const tenant = await getTenantOnDuty(ownerId);
+                if (!tenant?.phone) continue;
+                const message = `Hi ${tenant.name}, just a friendly reminder that it's your turn for house chores this week! Please clean the common area and remember tomorrow is garbage collection.`;
+                const result = await sendSMS(tenant.phone, message);
+                if (!result.success) console.error(`[Cron] Chore SMS failed for tenant ${tenant.id}: ${result.error}`);
+            }
+        } catch (error) {
+            console.error('[Cron] Error running weekly chore reminder:', error.message);
         }
-    } catch (error) {
-        console.error('[Cron] Error running weekly chore reminder:', error.message);
-    }
-});
+    });
+}
 
 if (require.main === module) {
     server.listen(PORT, () => {
         console.log(`Server running on port ${PORT}`);
-        console.log(`Stripe Mode: ${process.env.STRIPE_SECRET_KEY && process.env.STRIPE_SECRET_KEY.startsWith('sk_test_') ? 'TEST' : 'LIVE'}`);
+        const stripeKey = process.env.STRIPE_SECRET_KEY || '';
+        console.log(`Stripe Mode: ${!stripeKey ? 'NOT CONFIGURED' : stripeKey.includes('_test_') ? 'TEST' : 'LIVE'}`);
     });
 }
 
