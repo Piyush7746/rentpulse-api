@@ -82,6 +82,8 @@ app.use('/api/properties', (req, res, next) => {
     authMiddleware(req, res, next);
 }, propertiesRoutes);
 app.use('/api/contact', contactRoutes);
+// Public: anonymised average rents (no auth)
+app.use('/api/rent-report', require('./routes/rent-report'));
 
 // Protected Routes
 app.use('/api/tenants', authMiddleware, subscriptionMiddleware, tenantsRoutes);
